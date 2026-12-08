@@ -107,6 +107,22 @@
     clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove("show"), 2200);
   }
 
+  function ask(msg, okLabel) {
+    return new Promise((resolve) => {
+      const o = document.createElement("div");
+      o.className = "ask";
+      o.innerHTML = `<div class="ask-box"><p>${esc(msg)}</p><div class="btn-row"><button class="btn ghost" data-a="no">Cancel</button><button class="btn ${okLabel === "Delete" ? "danger" : ""}" data-a="yes">${esc(okLabel || "OK")}</button></div></div>`;
+      document.body.appendChild(o);
+      o.addEventListener("click", (e) => {
+        const b = e.target.closest("[data-a]");
+        if (!b && e.target !== o) return;
+        e.stopPropagation();
+        o.remove();
+        resolve(!!b && b.dataset.a === "yes");
+      });
+    });
+  }
+
   // ---------- Navigation ----------
   let tab = "today";
   const TITLES = { today: "Today", history: "History", checkin: "Check-in", peptides: "Peptides", reminders: "Reminders" };
@@ -745,7 +761,7 @@
           try {
             const data = migrate(JSON.parse(rd.result));
             if (!Array.isArray(data.peptides)) throw new Error("bad file");
-            if (!confirm(`Replace everything on this phone with the backup (${data.doses.length} doses, ${data.checkins.length} check-ins)?`)) return;
+            if (!(await ask(`Replace everything on this phone with the backup (${data.doses.length} doses, ${data.checkins.length} check-ins)?`, "Restore"))) return;
             db = data; save(); await rescheduleAll(); closeSheet(); render(); toast("Backup restored");
           } catch (err) { toast("That file isn't a Peptide Log backup"); }
         };
@@ -789,12 +805,12 @@
       case "log": if (sheetOpen) { closeSheet(); setTimeout(() => doseForm({ pid }), 260); } else doseForm({ pid }); break;
       case "edit-dose": doseForm({ id }); break;
       case "delete-dose":
-        if (confirm("Delete this dose?")) { db.doses = db.doses.filter((d) => d.id !== id); save(); closeSheet(); render(); toast("Deleted"); }
+        if (await ask("Delete this dose?", "Delete")) { db.doses = db.doses.filter((d) => d.id !== id); save(); closeSheet(); render(); toast("Deleted"); }
         break;
       case "checkin": checkinForm(); break;
       case "edit-checkin": checkinForm(id); break;
       case "delete-checkin":
-        if (confirm("Delete this check-in?")) { db.checkins = db.checkins.filter((c) => c.id !== id); save(); closeSheet(); render(); toast("Deleted"); }
+        if (await ask("Delete this check-in?", "Delete")) { db.checkins = db.checkins.filter((c) => c.id !== id); save(); closeSheet(); render(); toast("Deleted"); }
         break;
       case "pep": peptideDetail(pid); break;
       case "add-pep": peptideForm(); break;
@@ -807,7 +823,7 @@
       }
       case "delete-pep": {
         const n = db.doses.filter((d) => d.peptideId === pid).length;
-        if (!confirm(n ? `Delete this peptide and its ${n} logged doses? Archiving keeps the history instead.` : "Delete this peptide?")) break;
+        if (!(await ask(n ? `Delete this peptide and its ${n} logged doses? Archiving keeps the history instead.` : "Delete this peptide?", "Delete"))) break;
         db.peptides = db.peptides.filter((p) => p.id !== pid);
         db.doses = db.doses.filter((d) => d.peptideId !== pid);
         db.reminders = db.reminders.filter((r) => r.peptideId !== pid);
@@ -817,7 +833,7 @@
       case "add-rem": if (sheetOpen) { closeSheet(); setTimeout(() => reminderForm({ pid }), 260); } else reminderForm({ pid }); break;
       case "edit-rem": if (sheetOpen) { closeSheet(); setTimeout(() => reminderForm({ id }), 260); } else reminderForm({ id }); break;
       case "delete-rem":
-        if (confirm("Delete this reminder?")) { db.reminders = db.reminders.filter((r) => r.id !== id); save(); await rescheduleAll(); closeSheet(); render(); toast("Deleted"); }
+        if (await ask("Delete this reminder?", "Delete")) { db.reminders = db.reminders.filter((r) => r.id !== id); save(); await rescheduleAll(); closeSheet(); render(); toast("Deleted"); }
         break;
       case "go-reminders": go("reminders"); break;
       case "hist-kind": histFilter.kind = el.dataset.kind; if (histFilter.kind === "checkins") histFilter.pid = ""; render(); break;
