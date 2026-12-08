@@ -7,6 +7,7 @@
   const isNative = !!(Cap && Cap.isNativePlatform && Cap.isNativePlatform());
   const P = (Cap && Cap.Plugins) || {};
   const LN = isNative ? P.LocalNotifications : null;
+  const HP = isNative ? P.Health : null;
 
   // ---------- Storage ----------
   const KEY = "peptidelog.v1";
@@ -35,6 +36,8 @@
     d.checkins = d.checkins || [];
     d.reminders = d.reminders || [];
     d.settings = d.settings || {};
+    d.health = Object.assign({ connected: false, lastSync: null, weights: [], days: {}, workouts: [], sleep: null }, d.health || {});
+    d.peptides.forEach((p) => { if (p.planMg === undefined) p.planMg = null; });
     return d;
   }
   function save() {
@@ -101,10 +104,13 @@
   const MOODS = [["😣", "Awful"], ["😕", "Low"], ["😐", "OK"], ["🙂", "Good"], ["😄", "Great"]];
   const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
-  function toast(msg) {
+  function toast(msg, action) {
     const t = $("#toast");
-    t.textContent = msg; t.classList.add("show");
-    clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove("show"), 2200);
+    t.innerHTML = esc(msg) + (action ? ` <button class="toast-btn">${esc(action.label)}</button>` : "");
+    t.classList.toggle("actionable", !!action);
+    if (action) t.querySelector("button").onclick = () => { t.classList.remove("show"); action.fn(); };
+    t.classList.add("show");
+    clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove("show"), action ? 5000 : 2200);
   }
 
   function ask(msg, okLabel) {
@@ -125,7 +131,7 @@
 
   // ---------- Navigation ----------
   let tab = "today";
-  const TITLES = { today: "Today", history: "History", checkin: "Check-in", peptides: "Peptides", reminders: "Reminders" };
+  const TITLES = { today: "Home", history: "History", checkin: "Check-in", peptides: "Peptides", reminders: "Reminders" };
   function go(t) {
     tab = t;
     $$(".tabbar button").forEach((b) => b.classList.toggle("active", b.dataset.tab === t));
@@ -158,81 +164,162 @@
   window.addEventListener("popstate", () => { if (sheetOpen) closeSheet(true); });
   $("#backdrop").addEventListener("click", () => closeSheet());
 
-  // ---------- TODAY ----------
+  // ---------- HOME ----------
   function dueToday() {
     const wd = new Date().getDay();
     const today = localDate();
     const items = db.reminders
       .filter((r) => r.enabled && r.days.includes(wd) && pep(r.peptideId) && !pep(r.peptideId).archived)
       .sort((a, b) => a.time.localeCompare(b.time));
-    const takenCount = {};
-    db.doses.forEach((d) => { if (dayKey(d.takenAt) === today) takenCount[d.peptideId] = (takenCount[d.peptideId] || 0) + 1; });
+    const taken = {};
+    db.doses.filter((d) => dayKey(d.takenAt) === today).sort((a, b) => a.takenAt.localeCompare(b.takenAt))
+      .forEach((d) => { (taken[d.peptideId] = taken[d.peptideId] || []).push(d); });
     const seen = {};
-    return items.map((r) => {
-      seen[r.peptideId] = (seen[r.peptideId] || 0) + 1;
-      return { r, p: pep(r.peptideId), done: (takenCount[r.peptideId] || 0) >= seen[r.peptideId] };
+    const rows = items.map((r) => {
+      const i = seen[r.peptideId] = (seen[r.peptideId] || 0) + 1;
+      const dose = (taken[r.peptideId] || [])[i - 1] || null;
+      return { r, p: pep(r.peptideId), dose };
     });
+    // Doses logged today that weren't scheduled
+    const extras = [];
+    Object.keys(taken).forEach((pid) => {
+      const used = rows.filter((x) => x.p.id === pid).length;
+      taken[pid].slice(used).forEach((d) => extras.push(d));
+    });
+    return { rows, extras };
+  }
+
+  function latestWeight() {
+    const all = allWeights();
+    return all[all.length - 1] || null;
+  }
+  function allWeights() {
+    const a = db.checkins.filter((c) => c.weightKg != null).map((c) => ({ at: c.at, kg: c.weightKg, src: "Check-in" }));
+    const h = (db.health.weights || []).map((w) => ({ at: w.at, kg: w.kg, src: w.source || "Health Connect" }));
+    return a.concat(h).sort((x, y) => x.at.localeCompare(y.at));
+  }
+  function weightChange(days) {
+    const all = allWeights(); if (all.length < 2) return null;
+    const last = all[all.length - 1];
+    const cut = new Date(new Date(last.at).getTime() - days * 86400000).toISOString();
+    const base = all.find((w) => w.at >= cut) || all[0];
+    return base === last ? null : last.kg - base.kg;
   }
 
   function renderToday(v) {
-    const today = localDate();
-    const due = dueToday();
-    const todaysDoses = db.doses.filter((d) => dayKey(d.takenAt) === today).sort((a, b) => a.takenAt.localeCompare(b.takenAt));
+    const { rows, extras } = dueToday();
+    const doneN = rows.filter((x) => x.dose).length;
     const lastCheck = [...db.checkins].sort((a, b) => b.at.localeCompare(a.at))[0];
-    const weights = db.checkins.filter((c) => c.weightKg != null).sort((a, b) => a.at.localeCompare(b.at));
-    const latestW = weights[weights.length - 1];
-    const firstW = weights[0];
+    const hr = new Date().getHours();
+    const greet = hr < 12 ? "Good morning" : hr < 17 ? "Good afternoon" : "Good evening";
 
-    let html = `<p class="muted" style="margin:0 4px 6px">${new Date().toLocaleDateString("en-AU", { weekday: "long", day: "numeric", month: "long" })}</p>`;
+    let html = `<p class="muted" style="margin:0 4px 12px">${greet} · ${new Date().toLocaleDateString("en-AU", { weekday: "long", day: "numeric", month: "long" })}</p>`;
 
-    html += `<div class="stats">
-      <div class="stat"><div class="label">Doses today</div><div class="value">${todaysDoses.length}</div></div>
-      <div class="stat"><div class="label">Weight</div><div class="value">${latestW ? trim(latestW.weightKg) : "–"}<span class="small muted"> kg</span></div></div>
-      <div class="stat"><div class="label">Change</div><div class="value">${latestW && firstW && latestW !== firstW ? (latestW.weightKg - firstW.weightKg > 0 ? "+" : "") + trim(latestW.weightKg - firstW.weightKg) : "–"}</div></div>
-    </div>`;
+    // Today's doses
+    html += `<div class="card hero">
+      <div class="row between" style="margin-bottom:${rows.length ? 10 : 0}px">
+        <div><div class="strong" style="font-size:17px">Today's doses</div>
+        <div class="small muted">${rows.length ? `${doneN} of ${rows.length} taken` : "Nothing scheduled today"}</div></div>
+        ${rows.length ? ring(doneN, rows.length) : `<button class="btn small secondary" data-act="go-reminders">Set reminders</button>`}
+      </div>`;
+    rows.forEach(({ r, p, dose }) => {
+      const u = p.planMg ? unitsFor(p, p.planMg) : null;
+      html += `<div class="dose-row ${dose ? "done" : ""}">
+        <div class="swatch sm" style="background:${p.color}">${esc(p.name.slice(0, 2))}</div>
+        <div class="grow">
+          <div class="strong ellipsis">${esc(p.name)} <span class="small muted" style="font-weight:600">· ${fmtClock(r.time)}</span></div>
+          <div class="small muted ellipsis">${dose ? `Taken ${fmtTime(dose.takenAt)} · ${trim(dose.mg)} mg` : p.planMg ? `${trim(p.planMg)} mg · draw ${trim(round(u, 1))} units` : "Set your dose on the Peptides tab"}${r.label ? " · " + esc(r.label) : ""}</div>
+        </div>
+        ${dose ? `<span class="check">✓</span>` : `<button class="btn small" data-act="take" data-pid="${p.id}">${p.planMg ? "Take" : "Log"}</button>`}
+      </div>`;
+    });
+    extras.forEach((d) => {
+      const p = pep(d.peptideId) || { name: "Deleted", color: "#999" };
+      html += `<div class="dose-row done tap" data-act="edit-dose" data-id="${d.id}">
+        <div class="swatch sm" style="background:${p.color}">${esc(p.name.slice(0, 2))}</div>
+        <div class="grow"><div class="strong ellipsis">${esc(p.name)} <span class="small muted" style="font-weight:600">· extra</span></div>
+        <div class="small muted">Taken ${fmtTime(d.takenAt)} · ${trim(d.mg)} mg</div></div><span class="check">✓</span></div>`;
+    });
+    html += `</div>`;
 
-    html += `<div class="section-title">Scheduled today</div>`;
-    if (!due.length) {
-      html += `<div class="card empty">No reminders for today.<br><button class="btn small secondary" style="margin-top:10px" data-act="go-reminders">Set up reminders</button></div>`;
-    } else {
-      due.forEach(({ r, p, done }) => {
-        html += `<div class="card"><div class="row">
-          <div class="swatch" style="background:${p.color}">${esc(p.name.slice(0, 2))}</div>
-          <div class="grow"><div class="strong ellipsis">${esc(p.name)}</div><div class="small muted">${fmtClock(r.time)}${r.label ? " · " + esc(r.label) : ""}</div></div>
-          ${done ? `<span class="pill ok">✓ Done</span>` : `<button class="btn small" data-act="log" data-pid="${p.id}">Log</button>`}
-        </div></div>`;
-      });
+    // Activity & body
+    const day = (db.health.days || {})[localDate()] || {};
+    const lw = latestWeight();
+    const wc = weightChange(30);
+    html += `<div class="section-title row between"><span>Activity & body</span>${db.health.connected ? `<button class="link" data-act="health-sync">${db.health.lastSync ? "Synced " + fmtTime(db.health.lastSync) : "Sync"}</button>` : ""}</div>
+      <div class="tiles">
+        <div class="tile"><div class="label">Steps</div><div class="value">${day.steps != null ? Math.round(day.steps).toLocaleString("en-AU") : "–"}</div></div>
+        <div class="tile"><div class="label">Active energy</div><div class="value">${day.kcal != null ? Math.round(day.kcal).toLocaleString("en-AU") : "–"}<span class="unit"> kcal</span></div></div>
+        <div class="tile tap" data-act="go-checkin"><div class="label">Weight</div><div class="value">${lw ? trim(round(lw.kg, 1)) : "–"}<span class="unit"> kg</span></div>${wc != null ? `<div class="small ${wc <= 0 ? "good" : "muted"}">${wc > 0 ? "+" : ""}${trim(round(wc, 1))} kg in 30 days</div>` : ""}</div>
+        <div class="tile"><div class="label">Sleep last night</div><div class="value">${db.health.sleep && db.health.sleep.date === localDate() ? fmtMins(db.health.sleep.minutes) : "–"}</div></div>
+      </div>`;
+    if (!db.health.connected) {
+      html += isNative
+        ? `<div class="card row" style="margin-top:10px"><div class="grow small">Connect <b>Health Connect</b> to pull in weight, steps, workouts and sleep from Samsung Health, Google Fit, Fitbit and other apps.</div><button class="btn small" data-act="health-connect">Connect</button></div>`
+        : `<p class="small muted" style="margin:8px 4px 0">On your phone, connect Health Connect (Samsung Health, Google Fit, Fitbit) to fill these in automatically.</p>`;
     }
+    const todaysWorkouts = (db.health.workouts || []).filter((w) => dayKey(w.start) === localDate());
+    todaysWorkouts.forEach((w) => {
+      html += `<div class="card row small" style="margin-top:10px"><span class="strong grow">${esc(workoutName(w.type))}</span><span class="muted">${fmtMins(w.durationS / 60)}${w.kcal ? " · " + Math.round(w.kcal) + " kcal" : ""}</span></div>`;
+    });
 
-    html += `<div class="section-title">Logged today</div>`;
-    if (!todaysDoses.length) html += `<div class="card empty">Nothing logged yet today. Tap + to log a dose.</div>`;
-    todaysDoses.forEach((d) => { html += doseCard(d); });
+    // Dosing & vials table (like the spreadsheet)
+    const peps = activePeptides();
+    html += `<div class="section-title row between"><span>Dosing & vials</span><button class="link" data-act="go-peptides">Edit</button></div>
+      <div class="table-wrap"><table class="calc">
+        <thead><tr><th>Peptide</th><th>Dose</th><th>Units</th><th>mg/mL</th><th>Vial</th><th>Water</th><th>1 unit</th><th>Mixed</th><th>Use by</th><th>Left</th></tr></thead>
+        <tbody>${peps.map((p) => {
+          const c = conc(p); const s = vialStatus(p);
+          const u = p.planMg ? unitsFor(p, p.planMg) : null;
+          const late = s && s.daysLeft < 0;
+          return `<tr data-act="edit-pep" data-pid="${p.id}">
+            <td><span class="dot" style="background:${p.color}"></span> ${esc(p.name)}</td>
+            <td>${p.planMg ? trim(p.planMg) + " mg" : `<span class="muted">set</span>`}</td>
+            <td class="hl">${u != null ? trim(round(u, 1)) : "–"}</td>
+            <td>${c ? trim(round(c, 2)) : "–"}</td>
+            <td>${trim(p.vialMg)} mg</td>
+            <td>${trim(p.waterMl)} mL</td>
+            <td>${c ? trim(round(c / 100, 4)) + " mg" : "–"}</td>
+            <td>${p.mixedOn ? fmtShortDate(p.mixedOn) : `<span class="muted">–</span>`}</td>
+            <td class="${late ? "bad" : ""}">${s ? fmtShortDate(s.useBy) : "–"}</td>
+            <td>${s ? trim(round(s.remaining, 2)) + " mg" : "–"}</td>
+          </tr>`;
+        }).join("")}</tbody>
+      </table></div>
+      <p class="small muted" style="margin:6px 4px 0">Units are for a U-100 insulin syringe (100 units = 1 mL). Tap a row to change it.</p>`;
 
-    const vials = activePeptides().filter((p) => p.mixedOn);
-    if (vials.length) {
-      html += `<div class="section-title">Vials</div>`;
-      vials.forEach((p) => {
-        const s = vialStatus(p);
-        const expired = s.daysLeft < 0;
-        const low = s.pct <= 0.15;
-        html += `<div class="card tap" data-act="pep" data-pid="${p.id}">
-          <div class="row between"><div class="row"><span class="dot" style="background:${p.color}"></span><span class="strong">${esc(p.name)}</span></div>
-          ${expired ? `<span class="pill danger">Past use-by</span>` : low ? `<span class="pill warn">Running low</span>` : `<span class="pill grey">${s.daysLeft} days left</span>`}</div>
-          <div class="bar-track"><div class="bar-fill" style="width:${Math.round(s.pct * 100)}%;background:${p.color}"></div></div>
-          <div class="small muted" style="margin-top:6px">${trim(s.remaining)} of ${trim(p.vialMg)} mg left${s.dosesLeft != null ? ` · about ${s.dosesLeft} doses at your last amount` : ""} · use by ${fmtShortDate(s.useBy)}</div>
-        </div>`;
-      });
-    }
-
+    // Feeling
     html += `<div class="section-title">How you're feeling</div>`;
-    if (lastCheck) {
-      html += checkinCard(lastCheck);
-    } else {
-      html += `<div class="card empty">No check-ins yet.</div>`;
-    }
+    html += lastCheck ? checkinCard(lastCheck) : `<div class="card empty">No check-ins yet.</div>`;
     html += `<button class="btn secondary" data-act="checkin">Add a check-in</button>`;
     html += `<p class="disclaimer">General information only, not medical advice. Doses should come from your prescriber.</p>`;
     v.innerHTML = html;
+  }
+
+  function ring(done, total) {
+    const r = 18, c = 2 * Math.PI * r, f = total ? done / total : 0;
+    return `<svg width="48" height="48" viewBox="0 0 48 48" class="ring"><circle cx="24" cy="24" r="${r}" fill="none" stroke="var(--line)" stroke-width="5"/>
+      <circle cx="24" cy="24" r="${r}" fill="none" stroke="var(--accent)" stroke-width="5" stroke-linecap="round" stroke-dasharray="${c}" stroke-dashoffset="${c * (1 - f)}" transform="rotate(-90 24 24)"/>
+      <text x="24" y="28" text-anchor="middle" font-size="12" font-weight="800" fill="var(--text)">${done}/${total}</text></svg>`;
+  }
+  function fmtMins(m) {
+    if (m == null || !isFinite(m)) return "–";
+    m = Math.round(m); const h = Math.floor(m / 60), mm = m % 60;
+    return h ? `${h}h ${mm}m` : `${mm}m`;
+  }
+  function workoutName(t) {
+    if (!t || t === "other") return "Workout";
+    const s = t.replace(/([A-Z])/g, " $1").toLowerCase();
+    return s.charAt(0).toUpperCase() + s.slice(1);
+  }
+
+  // One-tap "Take" logs the planned dose now; otherwise open the form.
+  function quickTake(pid) {
+    const p = pep(pid);
+    if (!p || !p.planMg) return doseForm({ pid });
+    const d = { id: uid(), peptideId: p.id, mg: p.planMg, units: unitsFor(p, p.planMg), takenAt: new Date().toISOString(), loggedAt: new Date().toISOString(), site: "", notes: "" };
+    db.doses.push(d); save(); render();
+    toast(`Logged ${trim(p.planMg)} mg ${p.name}`, { label: "Undo", fn: () => { db.doses = db.doses.filter((x) => x.id !== d.id); save(); render(); } });
   }
 
   function doseCard(d) {
@@ -288,10 +375,11 @@
 
   // ---------- CHECK-IN tab ----------
   function renderCheckin(v) {
-    const weights = db.checkins.filter((c) => c.weightKg != null).sort((a, b) => a.at.localeCompare(b.at));
+    const weights = allWeights();
     const moods = db.checkins.filter((c) => c.mood).sort((a, b) => a.at.localeCompare(b.at));
     let html = `<button class="btn" data-act="checkin" style="margin-bottom:6px">New check-in</button>`;
-    html += `<div class="section-title">Weight</div><div class="card">${weights.length >= 2 ? lineChart(weights.slice(-60).map((c) => ({ x: c.at, y: c.weightKg })), "kg") : `<div class="empty">Log your weight in two or more check-ins to see a trend.</div>`}</div>`;
+    html += `<div class="section-title">Weight</div><div class="card">${weights.length >= 2 ? lineChart(weights.slice(-90).map((c) => ({ x: c.at, y: c.kg })), "kg") : `<div class="empty">Log your weight in two or more check-ins to see a trend.</div>`}</div>`;
+    html += activitySection();
     html += `<div class="section-title">Mood (last 30)</div><div class="card">${moods.length ? moodBars(moods.slice(-30)) : `<div class="empty">No mood logged yet.</div>`}</div>`;
     const recent = [...db.checkins].sort((a, b) => b.at.localeCompare(a.at)).slice(0, 20);
     html += `<div class="section-title">Recent check-ins</div>`;
@@ -375,7 +463,8 @@
       <div class="stat"><div class="label">Water</div><div class="value">${trim(p.waterMl)}<span class="small muted"> mL</span></div></div>
       <div class="stat"><div class="label">Strength</div><div class="value">${c ? trim(c) : "–"}<span class="small muted"> mg/mL</span></div></div>
     </div>
-    <p class="small muted" style="margin:6px 2px 0">${c ? `1 unit (0.01 mL) = ${trim(c / 100)} mg · 10 units = ${trim(c / 10)} mg` : "Set the vial amount and water to work out units."}</p>`;
+    <p class="small muted" style="margin:6px 2px 0">${c ? `1 unit (0.01 mL) = ${trim(c / 100)} mg · 10 units = ${trim(c / 10)} mg` : "Set the vial amount and water to work out units."}</p>
+    ${p.planMg && c ? `<div class="draw" style="margin:12px 0 0"><div class="small strong">Your dose</div><div class="units">${trim(p.planMg)} mg = ${trim(round(unitsFor(p, p.planMg), 1))} units</div></div>` : ""}`;
 
     html += `<div class="section-title">Current vial</div><div class="card">`;
     if (s) {
@@ -419,7 +508,7 @@
   }
 
   function peptideForm(pid) {
-    const p = pid ? pep(pid) : { name: "", code: "", vialMg: "", waterMl: "", color: COLORS[db.peptides.length % COLORS.length], whatItIs: "", benefits: "", notes: "", mixedOn: null };
+    const p = pid ? pep(pid) : { name: "", code: "", vialMg: "", waterMl: "", planMg: null, color: COLORS[db.peptides.length % COLORS.length], whatItIs: "", benefits: "", notes: "", mixedOn: null };
     const builtIn = !!p.infoKey;
     const html = `<h2>${pid ? "Edit peptide" : "Add a peptide"}</h2>
       <form id="pepForm">
@@ -432,6 +521,8 @@
           <label class="field"><span>BAC water (mL)</span><input type="number" name="waterMl" step="any" min="0" inputmode="decimal" value="${p.waterMl}"></label>
         </div>
         <p class="small muted" id="concOut" style="margin:-6px 2px 12px"></p>
+        <label class="field"><span>Your dose (mg)</span><input type="number" name="planMg" step="any" min="0" inputmode="decimal" value="${p.planMg || ""}" placeholder="From your prescriber"></label>
+        <p class="small muted" id="planOut" style="margin:-6px 2px 12px"></p>
         <label class="field"><span>Date current vial was mixed</span><input type="date" name="mixedOn" value="${p.mixedOn || ""}"></label>
         <label class="field"><span>Colour</span><div class="chips" id="colorChips">${COLORS.map((c) => `<button type="button" class="chip ${c === p.color ? "on" : ""}" data-color="${c}" style="width:36px;height:36px;padding:0;background:${c};border-color:${c === p.color ? "var(--text)" : c};border-width:${c === p.color ? 3 : 1}px"></button>`).join("")}</div></label>
         ${builtIn ? "" : `
@@ -447,8 +538,10 @@
       const updConc = () => {
         const m = num(f.vialMg.value), w = num(f.waterMl.value);
         $("#concOut", s).textContent = m && w ? `= ${trim(m / w)} mg/mL · 1 unit = ${trim(m / w / 100)} mg` : "";
+        const pm = num(f.planMg.value);
+        $("#planOut", s).textContent = m && w && pm ? `Draw ${trim(round(pm / (m / w) * 100, 1))} units (${trim(round(pm / (m / w), 3))} mL)` : "";
       };
-      f.vialMg.oninput = f.waterMl.oninput = updConc; updConc();
+      f.vialMg.oninput = f.waterMl.oninput = f.planMg.oninput = updConc; updConc();
       $$("#colorChips .chip", s).forEach((b) => b.onclick = () => {
         color = b.dataset.color;
         $$("#colorChips .chip", s).forEach((x) => { const on = x === b; x.style.borderColor = on ? "var(--text)" : x.dataset.color; x.style.borderWidth = on ? "3px" : "1px"; });
@@ -457,7 +550,7 @@
         e.preventDefault();
         const data = {
           name: f.name.value.trim(), code: f.code.value.trim(),
-          vialMg: num(f.vialMg.value) || 0, waterMl: num(f.waterMl.value) || 0,
+          vialMg: num(f.vialMg.value) || 0, waterMl: num(f.waterMl.value) || 0, planMg: num(f.planMg.value),
           mixedOn: f.mixedOn.value || null, color, notes: f.notes.value.trim()
         };
         if (!builtIn) { data.whatItIs = f.whatItIs.value.trim(); data.benefits = f.benefits.value.trim(); }
@@ -477,7 +570,8 @@
     if (!list.length) return toast("Add a peptide first");
     const pid = editing ? editing.peptideId : opts.pid || (list[0] && list[0].id);
     const ld = lastDose(pid);
-    const mg = editing ? editing.mg : ld ? ld.mg : "";
+    const startP = pep(pid);
+    const mg = editing ? editing.mg : startP && startP.planMg ? startP.planMg : ld ? ld.mg : "";
     const when = editing ? localInput(new Date(editing.takenAt)) : localInput();
     const site = editing ? editing.site : "";
     const html = `<h2>${editing ? "Edit dose" : "Log a dose"}</h2>
@@ -503,7 +597,7 @@
           : c ? `<div class="small">Enter an amount to see units. Strength ${trim(c)} mg/mL.</div>` : `<div class="small">Set this peptide's vial mg and water to see units.</div>`;
       };
       f.pid.onchange = () => {
-        if (!editing) { const l = lastDose(f.pid.value); f.mg.value = l ? l.mg : ""; }
+        if (!editing) { const np = pep(f.pid.value); const l = lastDose(f.pid.value); f.mg.value = np && np.planMg ? np.planMg : l ? l.mg : ""; }
         upd();
       };
       f.mg.oninput = upd; upd();
@@ -528,14 +622,14 @@
   // ---------- CHECK-IN form ----------
   function checkinForm(id) {
     const c = id ? db.checkins.find((x) => x.id === id) : null;
-    const lastW = [...db.checkins].filter((x) => x.weightKg != null).sort((a, b) => b.at.localeCompare(a.at))[0];
+    const lw0 = latestWeight(); const lastW = lw0 ? { weightKg: lw0.kg } : null;
     let mood = c ? c.mood : 0, energy = c ? c.energy : 0;
     const fx = new Set(c ? c.sideEffects || [] : []);
     const html = `<h2>${c ? "Edit check-in" : "How are you feeling?"}</h2>
       <form id="ciForm">
         <label class="field"><span>Mood</span><div class="scale" id="moodScale">${MOODS.map((m, i) => `<button type="button" data-v="${i + 1}" class="${mood === i + 1 ? "on" : ""}">${m[0]}<small>${m[1]}</small></button>`).join("")}</div></label>
         <label class="field"><span>Energy</span><div class="scale num" id="energyScale">${[1, 2, 3, 4, 5].map((n) => `<button type="button" data-v="${n}" class="${energy === n ? "on" : ""}">${n}<small>${["Drained", "Low", "OK", "Good", "High"][n - 1]}</small></button>`).join("")}</div></label>
-        <label class="field"><span>Weight (kg)</span><input type="number" name="weight" step="0.1" min="0" inputmode="decimal" value="${c && c.weightKg != null ? c.weightKg : ""}" placeholder="${lastW ? "Last: " + trim(lastW.weightKg) : "Optional"}"></label>
+        <label class="field"><span>Weight (kg)</span><input type="number" name="weight" step="0.1" min="0" inputmode="decimal" value="${c && c.weightKg != null ? c.weightKg : ""}" placeholder="${lastW ? "Last: " + trim(round(lastW.weightKg, 1)) : "Optional"}"></label>
         <label class="field"><span>Side effects</span><div class="chips" id="fxChips">${SIDE_EFFECTS.map((s) => `<button type="button" class="chip ${fx.has(s) ? "on" : ""}" data-v="${esc(s)}">${esc(s)}</button>`).join("")}</div></label>
         <label class="field"><span>How I'm feeling on it</span><textarea name="feeling" placeholder="Sleep, appetite, focus, anything you notice">${esc(c ? c.feeling : "")}</textarea></label>
         <label class="field"><span>Date and time</span><input type="datetime-local" name="when" value="${c ? localInput(new Date(c.at)) : localInput()}" required></label>
@@ -718,7 +812,7 @@
         if (!r.enabled || !p || p.archived) return;
         const [h, m] = r.time.split(":").map(Number);
         const ld = lastDose(p.id);
-        const body = ld ? `Last time: ${trim(ld.mg)} mg${ld.units != null ? ` (${trim(round(ld.units, 1))} units)` : ""}. Tap to log it.` : "Tap to log it.";
+        const body = p.planMg && conc(p) ? `${trim(p.planMg)} mg · draw ${trim(round(unitsFor(p, p.planMg), 1))} units. Tap to log it.` : ld ? `Last time: ${trim(ld.mg)} mg${ld.units != null ? ` (${trim(round(ld.units, 1))} units)` : ""}. Tap to log it.` : "Tap to log it.";
         r.days.forEach((d) => {
           notifications.push({
             id: r.nid * 10 + d,
@@ -738,6 +832,122 @@
     }
   }
 
+  // ---------- Health Connect ----------
+  const HEALTH_READ = ["weight", "steps", "calories", "distance", "workouts", "sleep"];
+  let syncing = false;
+
+  async function healthSync(interactive, announce) {
+    if (!HP) { if (interactive) toast("Health Connect works in the Android app"); return; }
+    if (syncing) return;
+    syncing = true;
+    try {
+      const av = await HP.isAvailable();
+      if (!av || !av.available) {
+        if (interactive || announce) toast("Health Connect isn't available on this phone. Install it from the Play Store.");
+        return;
+      }
+      if (interactive) {
+        const st = await HP.requestAuthorization({ read: HEALTH_READ, requestHistoryAccess: true });
+        db.health.connected = !!(st && st.readAuthorized && st.readAuthorized.length);
+        save();
+        if (!db.health.connected) { toast("No access given. You can allow it later in settings."); return; }
+      }
+      if (!db.health.connected) return;
+
+      const now = new Date();
+      const iso = (d) => d.toISOString();
+      const daysAgo = (n) => { const d = new Date(); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() - n); return d; };
+
+      // Weight (last 180 days)
+      try {
+        const r = await HP.readSamples({ dataType: "weight", startDate: iso(daysAgo(180)), endDate: iso(now), limit: 1000, ascending: true });
+        db.health.weights = (r.samples || []).filter((x) => x.value > 0).map((x) => ({
+          id: x.platformId || x.startDate, at: x.startDate,
+          kg: x.unit === "gram" ? x.value / 1000 : x.value, source: x.sourceName || "Health Connect"
+        }));
+      } catch (e) { /* not permitted */ }
+
+      // Daily totals (last 30 days)
+      const days = {};
+      const agg = async (type, key, scale) => {
+        try {
+          const r = await HP.queryAggregated({ dataType: type, startDate: iso(daysAgo(29)), endDate: iso(now), bucket: "day", aggregation: "sum" });
+          (r.samples || []).forEach((x) => {
+            const k = dayKey(x.startDate);
+            (days[k] = days[k] || {})[key] = (x.value || 0) * (scale || 1);
+          });
+        } catch (e) { /* not permitted */ }
+      };
+      await agg("steps", "steps");
+      await agg("calories", "kcal");
+      await agg("distance", "km", 0.001);
+      db.health.days = days;
+
+      // Workouts (last 30 days)
+      try {
+        const r = await HP.queryWorkouts({ startDate: iso(daysAgo(29)), endDate: iso(now), limit: 100, ascending: false });
+        db.health.workouts = (r.workouts || []).map((w) => ({
+          id: w.platformId || w.startDate, type: w.workoutType, start: w.startDate, end: w.endDate,
+          durationS: w.duration || (new Date(w.endDate) - new Date(w.startDate)) / 1000,
+          kcal: w.totalEnergyBurned || null, km: w.totalDistance ? w.totalDistance / 1000 : null, source: w.sourceName || ""
+        }));
+      } catch (e) { /* not permitted */ }
+
+      // Last night's sleep
+      try {
+        const r = await HP.readSamples({ dataType: "sleep", startDate: iso(new Date(now - 36 * 3600000)), endDate: iso(now), limit: 50 });
+        const sessions = (r.samples || []).sort((a, b) => b.endDate.localeCompare(a.endDate));
+        const last = sessions[0];
+        if (last) {
+          let mins;
+          if (last.stages && last.stages.length) {
+            mins = last.stages.filter((st) => st.stage !== "awake" && st.stage !== "inBed").reduce((s2, st) => s2 + (st.durationMinutes || 0), 0);
+          }
+          if (!mins) mins = (new Date(last.endDate) - new Date(last.startDate)) / 60000;
+          db.health.sleep = { date: dayKey(last.endDate), minutes: mins };
+        }
+      } catch (e) { /* not permitted */ }
+
+      db.health.lastSync = now.toISOString();
+      save();
+      if (!sheetOpen) render();
+      if (interactive || announce) toast("Health data synced");
+    } catch (e) {
+      if (interactive || announce) toast("Health sync failed: " + (e.message || e));
+    } finally {
+      syncing = false;
+    }
+  }
+
+  function activitySection() {
+    const d = db.health.days || {};
+    const keys = [];
+    for (let i = 13; i >= 0; i--) { const x = new Date(); x.setDate(x.getDate() - i); keys.push(localDate(x)); }
+    const steps = keys.map((k) => (d[k] && d[k].steps) || 0);
+    const has = steps.some((x) => x > 0);
+    let html = `<div class="section-title">Steps (last 14 days)</div><div class="card">`;
+    if (!has) {
+      html += `<div class="empty">${isNative ? (db.health.connected ? "No step data yet." : `Connect Health Connect to see your activity.<br><button class="btn small" style="margin-top:10px" data-act="health-connect">Connect</button>`) : "Your activity from Health Connect shows here in the Android app."}</div>`;
+    } else {
+      const max = Math.max(...steps, 1), W = 320, H = 110, gap = 4, bw = (W - gap * 13) / 14;
+      const accent = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() || "#0F766E";
+      const avg = steps.reduce((a, b) => a + b, 0) / steps.filter((x) => x > 0).length;
+      html += `<svg class="chart" viewBox="0 0 ${W} ${H + 14}">${steps.map((v, i) => { const h = (v / max) * H; return `<rect x="${i * (bw + gap)}" y="${H - h}" width="${bw}" height="${Math.max(h, 1)}" rx="3" fill="${accent}" opacity="${i === 13 ? 1 : 0.55}"/>`; }).join("")}
+        <text x="0" y="${H + 12}">${fmtShortDate(keys[0])}</text><text x="${W}" y="${H + 12}" text-anchor="end">Today</text></svg>
+        <div class="small muted" style="margin-top:6px">Average ${Math.round(avg).toLocaleString("en-AU")} steps a day</div>`;
+    }
+    html += `</div>`;
+    const ws = (db.health.workouts || []).slice(0, 8);
+    if (ws.length) {
+      html += `<div class="section-title">Workouts</div>`;
+      ws.forEach((w) => {
+        html += `<div class="card"><div class="row between"><span class="strong">${esc(workoutName(w.type))}</span><span class="small muted">${fmtDay(dayKey(w.start))}, ${fmtTime(w.start)}</span></div>
+          <div class="small muted">${fmtMins(w.durationS / 60)}${w.kcal ? " · " + Math.round(w.kcal) + " kcal" : ""}${w.km ? " · " + trim(round(w.km, 2)) + " km" : ""}${w.source ? " · " + esc(w.source) : ""}</div></div>`;
+      });
+    }
+    return html;
+  }
+
   // ---------- Settings / backup ----------
   function settingsSheet() {
     const html = `<h2>Backup and settings</h2>
@@ -747,6 +957,15 @@
         <div class="stat"><div class="label">Check-ins</div><div class="value">${db.checkins.length}</div></div>
         <div class="stat"><div class="label">Peptides</div><div class="value">${db.peptides.length}</div></div>
       </div></div>
+      <div class="section-title" style="margin-top:6px">Health Connect</div>
+      <div class="card">
+        <div class="small" style="margin-bottom:10px">${db.health.connected ? `Connected. Weight, steps, active energy, distance, workouts and sleep are read from Health Connect${db.health.lastSync ? `, last synced ${fmtDay(dayKey(db.health.lastSync)).toLowerCase()} at ${fmtTime(db.health.lastSync)}` : ""}. Nothing is written back.` : `Reads weight, steps, active energy, distance, workouts and sleep from Health Connect, which Samsung Health, Google Fit, Fitbit and most scales and watches sync to. Nothing is written back.`}</div>
+        ${isNative ? (db.health.connected
+          ? `<div class="btn-row" style="margin-top:0"><button class="btn small" data-act="health-sync">Sync now</button><button class="btn small ghost" data-act="health-settings">Permissions</button><button class="btn small ghost" data-act="health-off">Disconnect</button></div>`
+          : `<button class="btn small" data-act="health-connect">Connect Health Connect</button>`)
+          : `<div class="small muted">Available in the Android app.</div>`}
+      </div>
+      <div class="section-title">Backup</div>
       <button class="btn" data-act="export-json">Export backup (JSON)</button>
       <button class="btn secondary" data-act="export-csv" style="margin-top:10px">Export spreadsheet (CSV)</button>
       <button class="btn ghost" data-act="import" style="margin-top:10px">Restore from backup</button>
@@ -836,6 +1055,13 @@
         if (await ask("Delete this reminder?", "Delete")) { db.reminders = db.reminders.filter((r) => r.id !== id); save(); await rescheduleAll(); closeSheet(); render(); toast("Deleted"); }
         break;
       case "go-reminders": go("reminders"); break;
+      case "go-checkin": go("checkin"); break;
+      case "go-peptides": go("peptides"); break;
+      case "take": quickTake(pid); break;
+      case "health-connect": await healthSync(true); if (sheetOpen) { closeSheet(); } render(); break;
+      case "health-sync": await healthSync(false, true); if (sheetOpen) closeSheet(); render(); break;
+      case "health-settings": try { await HP.openHealthConnectSettings(); } catch (err) { toast("Couldn't open Health Connect"); } break;
+      case "health-off": db.health.connected = false; save(); closeSheet(); render(); toast("Disconnected. Revoke access in Health Connect too if you like."); break;
       case "hist-kind": histFilter.kind = el.dataset.kind; if (histFilter.kind === "checkins") histFilter.pid = ""; render(); break;
       case "ask-perm": if (await ensurePermission()) { await rescheduleAll(); toast("Notifications on"); } else toast("Turn on notifications in Android settings for Peptide Log"); render(); break;
       case "exact-perm": try { await LN.changeExactNotificationSetting(); } catch (err) { /* ignore */ } render(); break;
@@ -869,10 +1095,12 @@
     if (document.visibilityState === "visible" && !sheetOpen) {
       if (localDate() !== lastDay) lastDay = localDate();
       render();
+      if (db.health.connected && (!db.health.lastSync || Date.now() - new Date(db.health.lastSync) > 15 * 60000)) healthSync(false);
     }
   });
 
   // ---------- Start ----------
   go("today");
   setupNotifications().then(() => { if (db.reminders.length) rescheduleAll(); });
+  if (db.health.connected) healthSync(false);
 })();
