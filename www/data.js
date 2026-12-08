@@ -53,10 +53,10 @@ window.PEPTIDE_INFO = {
 };
 
 window.DEFAULT_PEPTIDES = [
-  { code: "NJ500", name: "NAD+", infoKey: "nad", vialMg: 500, waterMl: 5, color: "#D97706" },
-  { code: "CU100", name: "GHK-Cu", infoKey: "ghk", vialMg: 100, waterMl: 5, color: "#2563EB" },
+  { code: "NJ500", name: "NAD+", infoKey: "nad", vialMg: 500, waterMl: 5, color: "#EA580C" },
+  { code: "CU100", name: "GHK-Cu", infoKey: "ghk", vialMg: 100, waterMl: 5, color: "#0EA5E9" },
   { code: "SX5", name: "Semax", infoKey: "semax", vialMg: 5, waterMl: 2, color: "#7C3AED" },
-  { code: "RT20", name: "Retatrutide", infoKey: "reta", vialMg: 20, waterMl: 2, color: "#0F766E" }
+  { code: "RT20", name: "Retatrutide", infoKey: "reta", vialMg: 20, waterMl: 2, color: "#1E3A8A" }
 ];
 
 window.SIDE_EFFECTS = [
@@ -69,4 +69,4 @@ window.SITES = [
   "Arm left", "Arm right", "Glute", "Nasal", "Other"
 ];
 
-window.COLORS = ["#0F766E", "#2563EB", "#7C3AED", "#D97706", "#DB2777", "#DC2626", "#4D7C0F", "#475569"];
+window.COLORS = ["#1D5FD1", "#F97316", "#0EA5E9", "#7C3AED", "#DB2777", "#DC2626", "#4D7C0F", "#475569"];

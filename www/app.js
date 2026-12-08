@@ -36,8 +36,13 @@
     d.checkins = d.checkins || [];
     d.reminders = d.reminders || [];
     d.settings = d.settings || {};
-    d.health = Object.assign({ connected: false, lastSync: null, weights: [], days: {}, workouts: [], sleep: null }, d.health || {});
-    d.peptides.forEach((p) => { if (p.planMg === undefined) p.planMg = null; });
+    d.health = Object.assign({ connected: false, lastSync: null, weights: [], days: {}, workouts: [], sleep: null, sleepNights: {} }, d.health || {});
+    const recolour = { nad: ["#D97706", "#EA580C"], ghk: ["#2563EB", "#0EA5E9"], reta: ["#0F766E", "#1E3A8A"] };
+    d.peptides.forEach((p) => {
+      if (p.planMg === undefined) p.planMg = null;
+      const rc = recolour[p.infoKey];
+      if (rc && p.color === rc[0]) p.color = rc[1];
+    });
     return d;
   }
   function save() {
@@ -131,7 +136,7 @@
 
   // ---------- Navigation ----------
   let tab = "today";
-  const TITLES = { today: "Home", history: "History", checkin: "Check-in", peptides: "Peptides", reminders: "Reminders" };
+  const TITLES = { today: "Home", history: "History", checkin: "Health", peptides: "Peptides", reminders: "Reminders" };
   function go(t) {
     tab = t;
     $$(".tabbar button").forEach((b) => b.classList.toggle("active", b.dataset.tab === t));
@@ -243,22 +248,24 @@
     html += `</div>`;
 
     // Activity & body
-    const day = (db.health.days || {})[localDate()] || {};
-    const lw = latestWeight();
-    const wc = weightChange(30);
+    const H = healthData();
+    const day = H.days[localDate()] || {};
+    const lw = H.weights[H.weights.length - 1] || null;
+    const wc = (() => { const ws = H.weights; if (ws.length < 2) return null; const cut = new Date(Date.now() - 30 * 86400000).toISOString(); const base = ws.find((w) => w.at >= cut) || ws[0]; return base === lw ? null : lw.kg - base.kg; })();
+    const sleepT = H.sleepNights[localDate()];
     html += `<div class="section-title row between"><span>Activity & body</span>${db.health.connected ? `<button class="link" data-act="health-sync">${db.health.lastSync ? "Synced " + fmtTime(db.health.lastSync) : "Sync"}</button>` : ""}</div>
       <div class="tiles">
-        <div class="tile"><div class="label">Steps</div><div class="value">${day.steps != null ? Math.round(day.steps).toLocaleString("en-AU") : "–"}</div></div>
-        <div class="tile"><div class="label">Active energy</div><div class="value">${day.kcal != null ? Math.round(day.kcal).toLocaleString("en-AU") : "–"}<span class="unit"> kcal</span></div></div>
+        <div class="tile tap" data-act="go-checkin"><div class="label">Steps</div><div class="value">${day.steps != null ? Math.round(day.steps).toLocaleString("en-AU") : "–"}</div></div>
+        <div class="tile tap" data-act="go-checkin"><div class="label">Calories burnt</div><div class="value">${day.kcal != null ? Math.round(day.kcal).toLocaleString("en-AU") : "–"}<span class="unit"> kcal</span></div></div>
         <div class="tile tap" data-act="go-checkin"><div class="label">Weight</div><div class="value">${lw ? trim(round(lw.kg, 1)) : "–"}<span class="unit"> kg</span></div>${wc != null ? `<div class="small ${wc <= 0 ? "good" : "muted"}">${wc > 0 ? "+" : ""}${trim(round(wc, 1))} kg in 30 days</div>` : ""}</div>
-        <div class="tile"><div class="label">Sleep last night</div><div class="value">${db.health.sleep && db.health.sleep.date === localDate() ? fmtMins(db.health.sleep.minutes) : "–"}</div></div>
+        <div class="tile tap" data-act="go-checkin"><div class="label">Sleep last night</div><div class="value">${sleepT ? fmtMins(sleepT) : "–"}</div></div>
       </div>`;
     if (!db.health.connected) {
       html += isNative
         ? `<div class="card row" style="margin-top:10px"><div class="grow small">Connect <b>Health Connect</b> to pull in weight, steps, workouts and sleep from Samsung Health, Google Fit, Fitbit and other apps.</div><button class="btn small" data-act="health-connect">Connect</button></div>`
-        : `<p class="small muted" style="margin:8px 4px 0">On your phone, connect Health Connect (Samsung Health, Google Fit, Fitbit) to fill these in automatically.</p>`;
+        : `<p class="sample-note" style="margin-top:8px">Sample numbers in this preview. On your phone they come from Health Connect (Samsung Health, Google Fit, Fitbit).</p>`;
     }
-    const todaysWorkouts = (db.health.workouts || []).filter((w) => dayKey(w.start) === localDate());
+    const todaysWorkouts = H.workouts.filter((w) => dayKey(w.start) === localDate());
     todaysWorkouts.forEach((w) => {
       html += `<div class="card row small" style="margin-top:10px"><span class="strong grow">${esc(workoutName(w.type))}</span><span class="muted">${fmtMins(w.durationS / 60)}${w.kcal ? " · " + Math.round(w.kcal) + " kcal" : ""}</span></div>`;
     });
@@ -374,13 +381,64 @@
   }
 
   // ---------- CHECK-IN tab ----------
+  let trendDays = 14;
   function renderCheckin(v) {
-    const weights = allWeights();
+    const H = healthData();
+    const keys = lastDays(trendDays);
+    const cutoff = new Date(keys[0] + "T00:00:00").toISOString();
+    let weights = H.weights.filter((w) => w.at >= cutoff);
     const moods = db.checkins.filter((c) => c.mood).sort((a, b) => a.at.localeCompare(b.at));
-    let html = `<button class="btn" data-act="checkin" style="margin-bottom:6px">New check-in</button>`;
-    html += `<div class="section-title">Weight</div><div class="card">${weights.length >= 2 ? lineChart(weights.slice(-90).map((c) => ({ x: c.at, y: c.kg })), "kg") : `<div class="empty">Log your weight in two or more check-ins to see a trend.</div>`}</div>`;
-    html += activitySection();
-    html += `<div class="section-title">Mood (last 30)</div><div class="card">${moods.length ? moodBars(moods.slice(-30)) : `<div class="empty">No mood logged yet.</div>`}</div>`;
+    let html = `<button class="btn" data-act="checkin" style="margin-bottom:14px">New check-in</button>`;
+    html += `<div class="range">${[7, 14, 30, 90].map((n) => `<button data-act="range" data-n="${n}" class="${trendDays === n ? "on" : ""}">${n} days</button>`).join("")}</div>`;
+    if (H.sample) html += `<p class="sample-note">Sample data so you can see the charts. Your own data fills these on your phone.</p>`;
+
+    // Weight
+    html += `<div class="section-title">Weight</div><div class="card">`;
+    if (weights.length >= 2) {
+      const first = weights[0], last = weights[weights.length - 1], ch = last.kg - first.kg;
+      html += `<div class="chart-head"><span class="big">${trim(round(last.kg, 1))} <span class="small muted">kg</span></span><span class="small ${ch <= 0 ? "good" : "muted"}">${ch > 0 ? "+" : ""}${trim(round(ch, 1))} kg over ${trendDays} days</span></div>`;
+      html += lineChart(weights.map((w) => ({ x: w.at, y: w.kg })), "kg", "var(--accent)", false);
+    } else {
+      html += `<div class="empty">${H.weights.length ? `Not enough weigh-ins in the last ${trendDays} days.` : "Add your weight in a check-in, or connect Health Connect."}</div>`;
+    }
+    html += `</div>`;
+
+    // Sleep
+    const sleep = keys.map((k) => (H.sleepNights[k] != null ? H.sleepNights[k] / 60 : null));
+    html += `<div class="section-title">Sleep</div><div class="card">${chartOrEmpty(sleep, keys, {
+      color: "var(--accent)", unit: "h", fmt: (x) => fmtMins(x * 60), avgLabel: "Average", empty: "No sleep data yet. It comes from Health Connect."
+    })}</div>`;
+
+    // Calories
+    const kcal = keys.map((k) => (H.days[k] && H.days[k].kcal != null ? H.days[k].kcal : null));
+    html += `<div class="section-title">Calories burnt (active)</div><div class="card">${chartOrEmpty(kcal, keys, {
+      color: "var(--orange)", unit: "kcal", fmt: (x) => Math.round(x).toLocaleString("en-AU") + " kcal", avgLabel: "Average", empty: "No calorie data yet. It comes from Health Connect."
+    })}</div>`;
+
+    // Steps
+    const steps = keys.map((k) => (H.days[k] && H.days[k].steps != null ? H.days[k].steps : null));
+    html += `<div class="section-title">Steps</div><div class="card">${chartOrEmpty(steps, keys, {
+      color: "var(--accent)", fmt: (x) => Math.round(x).toLocaleString("en-AU"), avgLabel: "Average", empty: "No step data yet. It comes from Health Connect."
+    })}</div>`;
+
+    if (!H.sample && !db.health.connected && isNative) {
+      html += `<div class="card row"><div class="grow small">Connect <b>Health Connect</b> to fill in sleep, calories, steps and weight automatically.</div><button class="btn small" data-act="health-connect">Connect</button></div>`;
+    }
+
+    // Mood
+    const moodsIn = moods.filter((c) => c.at >= cutoff);
+    html += `<div class="section-title">Mood</div><div class="card">${moodsIn.length ? moodBars(moodsIn) : `<div class="empty">No mood logged in the last ${trendDays} days.</div>`}</div>`;
+
+    // Workouts
+    const ws = H.workouts.filter((w) => w.start >= cutoff).slice(0, 10);
+    if (ws.length) {
+      html += `<div class="section-title">Workouts</div>`;
+      ws.forEach((w) => {
+        html += `<div class="card"><div class="row between"><span class="strong">${esc(workoutName(w.type))}</span><span class="small muted">${fmtDay(dayKey(w.start))}, ${fmtTime(w.start)}</span></div>
+          <div class="small muted">${fmtMins(w.durationS / 60)}${w.kcal ? " · " + Math.round(w.kcal) + " kcal" : ""}${w.km ? " · " + trim(round(w.km, 2)) + " km" : ""}${w.source ? " · " + esc(w.source) : ""}</div></div>`;
+      });
+    }
+
     const recent = [...db.checkins].sort((a, b) => b.at.localeCompare(a.at)).slice(0, 20);
     html += `<div class="section-title">Recent check-ins</div>`;
     if (!recent.length) html += `<div class="card empty">No check-ins yet.</div>`;
@@ -393,7 +451,59 @@
     v.innerHTML = html;
   }
 
-  function lineChart(pts, unit) {
+  function lastDays(n) {
+    const keys = [];
+    for (let i = n - 1; i >= 0; i--) { const x = new Date(); x.setDate(x.getDate() - i); keys.push(localDate(x)); }
+    return keys;
+  }
+  function chartOrEmpty(vals, keys, o) {
+    const got = vals.filter((x) => x != null && x > 0);
+    if (!got.length) return `<div class="empty">${o.empty}</div>`;
+    const avg = got.reduce((a, b) => a + b, 0) / got.length;
+    const today = vals[vals.length - 1];
+    return `<div class="chart-head"><span class="big">${today != null && today > 0 ? o.fmt(today) : "–"}</span><span class="small muted">${o.avgLabel} ${o.fmt(avg)}</span></div>` + barChart(vals, keys, o.color, avg);
+  }
+  function barChart(vals, keys, color, avg) {
+    const W = 320, H = 120, B = 16, n = vals.length;
+    const gap = n > 40 ? 1 : n > 20 ? 2 : 4;
+    const bw = (W - gap * (n - 1)) / n;
+    const max = Math.max(...vals.map((x) => x || 0), avg || 0) * 1.1 || 1;
+    const y = (v) => H - (v / max) * H;
+    let bars = vals.map((v, i) => v ? `<rect x="${(i * (bw + gap)).toFixed(1)}" y="${y(v).toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(H - y(v), 1).toFixed(1)}" rx="${Math.min(3, bw / 3).toFixed(1)}" style="fill:${color}" opacity="${i === n - 1 ? 1 : 0.6}"/>` : "").join("");
+    const avgLine = avg ? `<line x1="0" x2="${W}" y1="${y(avg)}" y2="${y(avg)}" stroke="var(--muted)" stroke-dasharray="4 4" stroke-width="1"/>` : "";
+    return `<svg class="chart" viewBox="0 0 ${W} ${H + B}">${bars}${avgLine}
+      <text x="0" y="${H + 12}">${fmtShortDate(keys[0])}</text><text x="${W}" y="${H + 12}" text-anchor="end">Today</text></svg>`;
+  }
+
+  // Health data used for display. In the browser preview with no real data, show labelled sample data.
+  let sampleCache = null;
+  function healthData() {
+    const h = db.health;
+    const real = {
+      weights: allWeights(), days: h.days || {}, workouts: h.workouts || [],
+      sleepNights: Object.assign({}, h.sleepNights || {}, h.sleep ? { [h.sleep.date]: h.sleep.minutes } : {}), sample: false
+    };
+    const hasHealth = Object.keys(real.days).length || Object.keys(real.sleepNights).length || (h.weights || []).length;
+    if (isNative || hasHealth) return real;
+    if (!sampleCache) sampleCache = makeSample();
+    return Object.assign({}, sampleCache, { weights: real.weights.length >= 2 ? real.weights : sampleCache.weights });
+  }
+  function makeSample() {
+    let seed = 7; const rnd = () => ((seed = (seed * 9301 + 49297) % 233280) / 233280);
+    const days = {}, sleepNights = {}, weights = [];
+    const keys = lastDays(90);
+    keys.forEach((k, i) => {
+      days[k] = { steps: 5200 + rnd() * 6500, kcal: 260 + rnd() * 420 };
+      sleepNights[k] = 330 + rnd() * 150;
+      if (i % 3 === 0) weights.push({ at: k + "T07:00:00", kg: 98 - i * 0.07 + (rnd() - 0.5) * 0.8, src: "Sample" });
+    });
+    const t = keys[keys.length - 1];
+    const workouts = [{ type: "strengthTraining", start: t + "T06:00:00", durationS: 3000, kcal: 280, km: null, source: "Sample" },
+      { type: "running", start: keys[keys.length - 3] + "T17:30:00", durationS: 1900, kcal: 340, km: 5.1, source: "Sample" }];
+    return { days, sleepNights, weights, workouts, sample: true };
+  }
+
+  function lineChart(pts, unit, color, footer) {
     const W = 320, H = 160, L = 34, R = 10, T = 12, B = 22;
     const ys = pts.map((p) => p.y);
     let min = Math.min(...ys), max = Math.max(...ys);
@@ -405,20 +515,20 @@
     const d = pts.map((p, i) => `${i ? "L" : "M"}${sx(new Date(p.x).getTime()).toFixed(1)},${sy(p.y).toFixed(1)}`).join(" ");
     const ticks = [min + (max - min) * 0.15, (min + max) / 2, max - (max - min) * 0.15];
     const first = pts[0], lastP = pts[pts.length - 1];
-    const accent = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() || "#0F766E";
+    const accent = color || "var(--accent)";
     return `<svg class="chart" viewBox="0 0 ${W} ${H}">
       ${ticks.map((t) => `<line class="axis" x1="${L}" x2="${W - R}" y1="${sy(t)}" y2="${sy(t)}" stroke-dasharray="3 4"/><text x="${L - 6}" y="${sy(t) + 3}" text-anchor="end">${round(t, 1)}</text>`).join("")}
-      <path d="${d}" fill="none" stroke="${accent}" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
-      ${pts.map((p) => `<circle cx="${sx(new Date(p.x).getTime())}" cy="${sy(p.y)}" r="3" fill="${accent}"/>`).join("")}
+      <path d="${d}" fill="none" style="stroke:${accent}" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+      ${pts.map((p) => `<circle cx="${sx(new Date(p.x).getTime())}" cy="${sy(p.y)}" r="3" style="fill:${accent}"/>`).join("")}
       <text x="${L}" y="${H - 6}">${fmtShortDate(dayKey(first.x))}</text>
       <text x="${W - R}" y="${H - 6}" text-anchor="end">${fmtShortDate(dayKey(lastP.x))}</text>
     </svg>
-    <div class="row between small" style="margin-top:6px"><span class="muted">Start ${trim(first.y)} ${unit}</span><span class="strong">Now ${trim(lastP.y)} ${unit} (${lastP.y - first.y > 0 ? "+" : ""}${trim(lastP.y - first.y)})</span></div>`;
+    ${footer === false ? "" : `<div class="row between small" style="margin-top:6px"><span class="muted">Start ${trim(first.y)} ${unit}</span><span class="strong">Now ${trim(lastP.y)} ${unit} (${lastP.y - first.y > 0 ? "+" : ""}${trim(lastP.y - first.y)})</span></div>`}`;
   }
   function moodBars(list) {
     const W = 320, H = 110, gap = 3;
     const bw = Math.max(4, (W - gap * (list.length - 1)) / Math.max(list.length, 1));
-    const colors = ["#DC2626", "#F97316", "#EAB308", "#22C55E", "#0F766E"];
+    const colors = ["#DC2626", "#F97316", "#EAB308", "#22C55E", "#1D5FD1"];
     const avg = list.reduce((s, c) => s + c.mood, 0) / list.length;
     return `<svg class="chart" viewBox="0 0 ${W} ${H}">
       ${list.map((c, i) => { const h = (c.mood / 5) * (H - 10); return `<rect x="${i * (bw + gap)}" y="${H - h}" width="${bw}" height="${h}" rx="3" fill="${colors[c.mood - 1]}"/>`; }).join("")}
@@ -893,19 +1003,21 @@
         }));
       } catch (e) { /* not permitted */ }
 
-      // Last night's sleep
+      // Sleep, last 30 nights (grouped by the morning you woke up)
       try {
-        const r = await HP.readSamples({ dataType: "sleep", startDate: iso(new Date(now - 36 * 3600000)), endDate: iso(now), limit: 50 });
-        const sessions = (r.samples || []).sort((a, b) => b.endDate.localeCompare(a.endDate));
-        const last = sessions[0];
-        if (last) {
-          let mins;
-          if (last.stages && last.stages.length) {
-            mins = last.stages.filter((st) => st.stage !== "awake" && st.stage !== "inBed").reduce((s2, st) => s2 + (st.durationMinutes || 0), 0);
-          }
-          if (!mins) mins = (new Date(last.endDate) - new Date(last.startDate)) / 60000;
-          db.health.sleep = { date: dayKey(last.endDate), minutes: mins };
-        }
+        const r = await HP.readSamples({ dataType: "sleep", startDate: iso(daysAgo(30)), endDate: iso(now), limit: 300, ascending: true });
+        const nights = {};
+        (r.samples || []).forEach((x) => {
+          let mins = 0;
+          if (x.stages && x.stages.length) mins = x.stages.filter((st) => st.stage !== "awake" && st.stage !== "inBed").reduce((a2, st) => a2 + (st.durationMinutes || 0), 0);
+          if (!mins) mins = (new Date(x.endDate) - new Date(x.startDate)) / 60000;
+          if (x.sleepState === "awake" || x.sleepState === "inBed") return;
+          const k = dayKey(x.endDate);
+          nights[k] = (nights[k] || 0) + mins;
+        });
+        db.health.sleepNights = nights;
+        const t = nights[localDate()];
+        db.health.sleep = t ? { date: localDate(), minutes: t } : null;
       } catch (e) { /* not permitted */ }
 
       db.health.lastSync = now.toISOString();
@@ -917,35 +1029,6 @@
     } finally {
       syncing = false;
     }
-  }
-
-  function activitySection() {
-    const d = db.health.days || {};
-    const keys = [];
-    for (let i = 13; i >= 0; i--) { const x = new Date(); x.setDate(x.getDate() - i); keys.push(localDate(x)); }
-    const steps = keys.map((k) => (d[k] && d[k].steps) || 0);
-    const has = steps.some((x) => x > 0);
-    let html = `<div class="section-title">Steps (last 14 days)</div><div class="card">`;
-    if (!has) {
-      html += `<div class="empty">${isNative ? (db.health.connected ? "No step data yet." : `Connect Health Connect to see your activity.<br><button class="btn small" style="margin-top:10px" data-act="health-connect">Connect</button>`) : "Your activity from Health Connect shows here in the Android app."}</div>`;
-    } else {
-      const max = Math.max(...steps, 1), W = 320, H = 110, gap = 4, bw = (W - gap * 13) / 14;
-      const accent = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() || "#0F766E";
-      const avg = steps.reduce((a, b) => a + b, 0) / steps.filter((x) => x > 0).length;
-      html += `<svg class="chart" viewBox="0 0 ${W} ${H + 14}">${steps.map((v, i) => { const h = (v / max) * H; return `<rect x="${i * (bw + gap)}" y="${H - h}" width="${bw}" height="${Math.max(h, 1)}" rx="3" fill="${accent}" opacity="${i === 13 ? 1 : 0.55}"/>`; }).join("")}
-        <text x="0" y="${H + 12}">${fmtShortDate(keys[0])}</text><text x="${W}" y="${H + 12}" text-anchor="end">Today</text></svg>
-        <div class="small muted" style="margin-top:6px">Average ${Math.round(avg).toLocaleString("en-AU")} steps a day</div>`;
-    }
-    html += `</div>`;
-    const ws = (db.health.workouts || []).slice(0, 8);
-    if (ws.length) {
-      html += `<div class="section-title">Workouts</div>`;
-      ws.forEach((w) => {
-        html += `<div class="card"><div class="row between"><span class="strong">${esc(workoutName(w.type))}</span><span class="small muted">${fmtDay(dayKey(w.start))}, ${fmtTime(w.start)}</span></div>
-          <div class="small muted">${fmtMins(w.durationS / 60)}${w.kcal ? " · " + Math.round(w.kcal) + " kcal" : ""}${w.km ? " · " + trim(round(w.km, 2)) + " km" : ""}${w.source ? " · " + esc(w.source) : ""}</div></div>`;
-      });
-    }
-    return html;
   }
 
   // ---------- Settings / backup ----------
@@ -1058,6 +1141,7 @@
       case "go-checkin": go("checkin"); break;
       case "go-peptides": go("peptides"); break;
       case "take": quickTake(pid); break;
+      case "range": trendDays = +el.dataset.n; render(); break;
       case "health-connect": await healthSync(true); if (sheetOpen) { closeSheet(); } render(); break;
       case "health-sync": await healthSync(false, true); if (sheetOpen) closeSheet(); render(); break;
       case "health-settings": try { await HP.openHealthConnectSettings(); } catch (err) { toast("Couldn't open Health Connect"); } break;
