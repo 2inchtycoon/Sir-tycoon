@@ -1,0 +1,29 @@
+{
+  "name": "peptide-log",
+  "version": "1.0.0",
+  "description": "Personal peptide dose log with reminders (Capacitor Android app)",
+  "scripts": {
+    "sync": "cap sync android"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/2inchtycoon/sir-tycoon.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "bugs": {
+    "url": "https://github.com/2inchtycoon/sir-tycoon/issues"
+  },
+  "homepage": "https://github.com/2inchtycoon/sir-tycoon#readme",
+  "dependencies": {
+    "@capacitor/android": "^9.1.1",
+    "@capacitor/core": "^9.1.1",
+    "@capacitor/filesystem": "^9.0.0",
+    "@capacitor/local-notifications": "^9.0.0",
+    "@capacitor/share": "^9.0.2"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^9.1.1"
+  }
+}
